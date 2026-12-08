@@ -1,4 +1,4 @@
-r"""Director between two Si pillars, vertical cross-section (Kara et al., Nat. Phys. 21, 1404 (2025), Fig. 1b,e).
+r"""lc_director: director between two Si pillars, vertical cross-section (Kara et al., Nat. Phys. 21, 1404 (2025), Fig. 1b,e).
 2D, one elastic constant: n = (cos th, 0, sin th), th = sum_j k_j arg(r - r_j) + psi, laplace(psi) = 0.
 Pillars + wafer homeotropic (-1/4 in the bottom corners). top="air": homeotropic, two +1/4 (tied to the
 top-left / top-right corner by a 90 deg wall when pulled into the bulk). top="water": planar, one half-turn
@@ -24,8 +24,14 @@ def _grid(N, Nx):
     return X, Z, edge, splu(sp.csc_matrix((vals, (rows, cols)), shape=(N * Nx,) * 2))
 
 
-def director_angle(top="air", defects=None, N=81, Nx=None):
-    """X, Z, theta. air: defects=[(x1,z1),(x2,z2)] (+1/4 each, tied to TL / TR corner); water: [(x,z)] (1/2)."""
+def director_angle(top="air", defects=None, N=81, Nx=None, defect=None, iters=None):
+    """X, Z, theta. air: defects=[(x1,z1),(x2,z2)] (+1/4 each, tied to TL / TR corner); water: [(x,z)] (1/2).
+    Old calls also work: top="homeotropic" -> "air", top="free" -> "water" (now with a planar water
+    surface), defect=(k, (x, z)) -> defects=[(x, z)]; `iters` is ignored (the solve is direct)."""
+    if isinstance(top, (int, np.integer)) and not isinstance(top, bool):   # old positional order: N first
+        top, N = (defects or "free"), top; defects = None
+    top = {"homeotropic": "air", "free": "water"}.get(top, top)
+    if defect is not None: defects = [defect[1]]
     # a defect exactly on a wall would put its branch cut along that wall; keep it a hair inside instead
     d = [tuple(float(np.clip(q, 1e-7, 1 - 1e-7)) for q in p) for p in (defects or defaults(top))]
     if (top, len(d)) not in (("air", 2), ("water", 1)):
@@ -46,12 +52,14 @@ def director_angle(top="air", defects=None, N=81, Nx=None):
     jump = lambda a, b: v[b][0] - v[a][-1]
     nR, nL = np.round((-H - jump(0, 1)) / np.pi), np.round((jump(3, 0) + H) / np.pi)
     a, b = jump(1, 2) - nR * np.pi - want[CORNERS[1]], jump(2, 3) + nL * np.pi - want[CORNERS[0]]
+    f = (b - a) / (2 * np.pi)
+    cands = {np.round(f)} if abs(f - np.floor(f) - 0.5) > 0.2 else {np.floor(f), np.ceil(f)}
     best = None
-    for nT in {np.floor((b - a) / (2 * np.pi)), np.ceil((b - a) / (2 * np.pi))}:
+    for nT in cands:
         P = np.zeros_like(X)                       # the two closest ways to share the turn between the top
         for s, vv, n in zip(sl, v, (0, nR, nT, nL)): P[s] = vv + n * np.pi   # corners: keep the cheaper one
         th = lu.solve(np.where(edge, P, 0.0).ravel()).reshape(X.shape) + S
-        F = frank_energy(X, Z, th, d)
+        F = frank_energy(X, Z, th, d) if len(cands) > 1 else 0.0
         if best is None or F < best[0]: best = (F, th)
     return X, Z, best[1]
 
@@ -65,83 +73,18 @@ def frank_energy(X, Z, th, defects=(), core=0.05):
     return 0.5 * g[ok].sum() * dx * dz
 
 
-def interactive(N=61, sticks=25):
-    """Drag the red defects anywhere; switch air / water (resets the defects). Jupyter: `%matplotlib widget`.
-    While dragging only the moving parts are redrawn (blitting)."""
-    import time
+def plot(top="air", defects=None, N=61, sticks=25, ax=None):
+    """Static picture of the director field (red: defects, blue: bottom -1/4 corners)."""
     import matplotlib.pyplot as plt
-    from matplotlib.collections import LineCollection
-    from matplotlib.widgets import RadioButtons
-    st = {"top": "air", "d": defaults("air"), "drag": None, "bg": None, "t": 0.0, "pending": False}
-    fig, ax = plt.subplots(figsize=(6, 6.4)); fig.subplots_adjust(left=0.25)
-    ax.set(xlim=(-0.03, 1.03), ylim=(-0.03, 1.03), aspect="equal", xticks=[], yticks=[])
-    ax.plot([0, 1], [0, 0], "b.", ms=14)
-    X, Z, _, _ = _grid(N, N); k = max(1, (N - 1) // (sticks - 1)); sub = np.s_[::k, ::k]
-    cx, cz, h = X[sub].ravel(), Z[sub].ravel(), 0.4 * k / (N - 1)        # stick centres, half-length
-    rods = LineCollection([], colors="0.2", lw=0.8)
-    walls = [ax.plot([], [], "r--", lw=1)[0] for _ in CORNERS]
-    dots, = ax.plot([], [], "r.", ms=16); top_line, = ax.plot([0, 1], [1, 1], lw=3)
-    moving = [ax.add_collection(rods), top_line, *walls, dots, ax.title]
-    # browser backends (Jupyter widget / nbagg) send a whole image per blit and queue them up: let them
-    # merge redraws with draw_idle instead; desktop windows (Qt, Tk, ...) blit the moving parts only
-    web = any(w in type(fig.canvas).__module__ for w in ("ipympl", "nbagg", "webagg"))
-    for a in moving: a.set_animated(not web)
-
-    def update():
-        top, d = st["top"], st["d"]
-        _, _, th = director_angle(top, d, N)
-        t = th[sub].ravel(); ux, uz = h * np.cos(t), h * np.sin(t)
-        rods.set_segments(np.stack([np.c_[cx - ux, cz - uz], np.c_[cx + ux, cz + uz]], 1))
-        dots.set_data(*zip(*d))
-        for w, c, p in zip(walls, CORNERS, d + [None]): w.set_data(*zip(p, c) if top == "air" else ([], []))
-        ax.set_title(f"{top}: {'+1/4' if top == 'air' else '1/2'} at "
-                     + ", ".join(f"({x:.2f}, {z:.2f})" for x, z in d)
-                     + f"\nF/K = {frank_energy(X, Z, th, d):.2f}")
-
-    def blit():
-        c = fig.canvas
-        if web or st["bg"] is None or not getattr(c, "supports_blit", False):
-            for a in moving: a.set_animated(False)   # plain redraws from now on
-            return c.draw_idle()
-        c.restore_region(st["bg"])
-        for a in moving: fig.draw_artist(a)
-        c.blit(fig.bbox)
-
-    def on_draw(e):  # after any full redraw (start, resize, mode switch): store background, draw moving parts
-        if not moving[0].get_animated(): return
-        st["bg"] = fig.canvas.copy_from_bbox(fig.bbox)
-        for a in moving: fig.draw_artist(a)
-
-    def press(e):
-        if e.inaxes is ax:
-            r = [np.hypot(x - e.xdata, z - e.ydata) for x, z in st["d"]]
-            st["drag"] = int(np.argmin(r)) if min(r) < 0.06 else None
-
-    def render():
-        st["pending"] = False; st["t"] = time.perf_counter(); update(); blit()
-
-    def move(e):  # at most ~40 updates per second, so mouse events can never pile up
-        if st["drag"] is not None and e.inaxes is ax:
-            st["d"][st["drag"]] = (min(max(e.xdata, 0), 1), min(max(e.ydata, 0), 1))
-            if time.perf_counter() - st["t"] > 0.025: render()
-            else: st["pending"] = True
-
-    def release(e):
-        st["drag"] = None
-        if st["pending"]: render()
-
-    def switch(t):
-        st.update(top=t, d=defaults(t), drag=None, pending=False); top_line.set_color("0.6" if t == "air" else "tab:blue")
-        update(); fig.canvas.draw_idle()
-
-    radio = RadioButtons(fig.add_axes([0.02, 0.45, 0.18, 0.12]), ["air", "water"])
-    radio.on_clicked(switch)
-    for ev, f in [("draw_event", on_draw), ("button_press_event", press), ("motion_notify_event", move),
-                  ("button_release_event", release)]: fig.canvas.mpl_connect(ev, f)
-    fig._keep = radio  # keep the widget alive
-    switch("air"); plt.show()
-    return fig
-
-
-if __name__ == "__main__":
-    interactive()
+    ax = ax or plt.gca()
+    d = defects or defaults(top)
+    X, Z, th = director_angle(top, d, N)
+    k = max(1, (N - 1) // (sticks - 1)); s = np.s_[::k, ::k]
+    ax.quiver(X[s], Z[s], np.cos(th[s]), np.sin(th[s]), headwidth=0, headlength=0, headaxislength=0, pivot="mid")
+    ax.plot([0, 1], [1, 1], lw=3, color="0.6" if top == "air" else "tab:blue")
+    if top == "air":
+        for p, c in zip(d, CORNERS): ax.plot(*zip(p, c), "r--", lw=1)
+    ax.plot(*zip(*d), "r.", ms=14); ax.plot([0, 1], [0, 0], "b.", ms=14)
+    ax.set(aspect="equal", xticks=[], yticks=[], xlim=(-0.03, 1.03), ylim=(-0.03, 1.03),
+           title=f"{top}: F/K = {frank_energy(X, Z, th, d):.2f}")
+    return ax
